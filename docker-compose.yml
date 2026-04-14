@@ -13,6 +13,11 @@ services:
       - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U qa"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
 
   kafka:
     image: redpandadata/redpanda:v24.1.9
@@ -31,6 +36,51 @@ services:
     ports:
       - "9092:9092"
       - "9644:9644"
+    healthcheck:
+      test: ["CMD", "rpk", "cluster", "health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ========== Redis for caching and rate limiting ==========
+  redis:
+    image: redis:7-alpine
+    container_name: qa_redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # ========== New Kafka Topics Setup ==========
+  kafka-init:
+    image: redpandadata/redpanda:v24.1.9
+    container_name: qa_kafka_init
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+      echo 'Creating Kafka topics...' &&
+      sleep 3 &&
+      rpk topic create notifications --partitions 3 --replicas 1 2>/dev/null || true &&
+      rpk topic create payments --partitions 3 --replicas 1 2>/dev/null || true &&
+      rpk topic create inventory --partitions 3 --replicas 1 2>/dev/null || true &&
+      rpk topic create analytics --partitions 3 --replicas 1 2>/dev/null || true &&
+      rpk topic create dead_letter_queue --partitions 1 --replicas 1 2>/dev/null || true &&
+      rpk topic create order-events-v2 --partitions 3 --replicas 1 2>/dev/null || true &&
+      rpk topic create payment-events --partitions 3 --replicas 1 2>/dev/null || true &&
+      rpk topic create inventory-events --partitions 3 --replicas 1 2>/dev/null || true &&
+      rpk topic create notification-events --partitions 3 --replicas 1 2>/dev/null || true &&
+      rpk topic create saga-events --partitions 3 --replicas 1 2>/dev/null || true &&
+      rpk topic create outbox-events --partitions 3 --replicas 1 2>/dev/null || true &&
+      echo 'Kafka topics created successfully'
+      "
 
   api-rest:
     build: ./services/api-rest
@@ -38,13 +88,139 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg2://qa:qa@postgres:5432/qa_kit
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
-      KAFKA_ORDER_TOPIC: order_events
+      KAFKA_ORDER_TOPIC: order-events-v2
+      KAFKA_NOTIFICATION_TOPIC: notifications
+      KAFKA_PAYMENT_TOPIC: payments
+      KAFKA_INVENTORY_TOPIC: inventory
+      REDIS_URL: redis://redis:6379
       RESET_ORDERS_ON_START: "true"
+      ENABLE_RATE_LIMIT: "true"
+      RATE_LIMIT_PER_MINUTE: 60
+      CIRCUIT_BREAKER_FAILURE_THRESHOLD: 5
+      CIRCUIT_BREAKER_RECOVERY_TIMEOUT: 30
     depends_on:
       - postgres
       - kafka
+      - redis
+      - kafka-init
     ports:
       - "8000:8000"
+
+  # ========== Notification Service ==========
+  notification-service:
+    build: ./services/notification-service
+    container_name: qa_notification_service
+    environment:
+      DATABASE_URL: postgresql+psycopg2://qa:qa@postgres:5432/qa_kit
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_NOTIFICATION_TOPIC: notifications
+      KAFKA_CONSUMER_TOPICS: order_events,payment_events,inventory-events
+      REDIS_URL: redis://redis:6379
+      SERVICE_PORT: 8003
+    depends_on:
+      - postgres
+      - kafka
+      - redis
+    ports:
+      - "8003:8003"
+
+  # ========== Payment Service ==========
+  payment-service:
+    build: ./services/payment-service
+    container_name: qa_payment_service
+    environment:
+      DATABASE_URL: postgresql+psycopg2://qa:qa@postgres:5432/qa_kit
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_PAYMENT_TOPIC: payments
+      KAFKA_ORDER_TOPIC: order-events-v2
+      REDIS_URL: redis://redis:6379
+      STRIPE_API_KEY: sk_test_placeholder
+      PAYPAL_CLIENT_ID: placeholder
+      SERVICE_PORT: 8004
+      RATE_LIMIT_PER_MINUTE: 100
+    depends_on:
+      - postgres
+      - kafka
+      - redis
+    ports:
+      - "8004:8004"
+
+  # ========== Inventory Service ==========
+  inventory-service:
+    build: ./services/inventory-service
+    container_name: qa_inventory_service
+    environment:
+      DATABASE_URL: postgresql+psycopg2://qa:qa@postgres:5432/qa_kit
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_INVENTORY_TOPIC: inventory
+      KAFKA_CONSUMER_TOPICS: order-events-v2,payment-events
+      REDIS_URL: redis://redis:6379
+      SERVICE_PORT: 8005
+      LOW_STOCK_THRESHOLD: 10
+    depends_on:
+      - postgres
+      - kafka
+      - redis
+    ports:
+      - "8005:8005"
+
+  # ========== Analytics Service ==========
+  analytics-service:
+    build: ./services/analytics-service
+    container_name: qa_analytics_service
+    environment:
+      DATABASE_URL: postgresql+psycopg2://qa:qa@postgres:5432/qa_kit
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_ANALYTICS_TOPIC: analytics
+      KAFKA_CONSUMER_TOPICS: order_events,payment_events,inventory-events,notification-events
+      ELASTICSEARCH_HOST: http://elasticsearch:9200
+      REDIS_URL: redis://redis:6379
+      SERVICE_PORT: 8006
+    depends_on:
+      - postgres
+      - kafka
+      - elasticsearch
+      - redis
+    ports:
+      - "8006:8006"
+
+  # ========== Outbox Worker (Transactional Outbox Pattern) ==========
+  outbox-worker:
+    build: ./services/outbox-worker
+    container_name: qa_outbox_worker
+    environment:
+      DATABASE_URL: postgresql+psycopg2://qa:qa@postgres:5432/qa_kit
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      REDIS_URL: redis://redis:6379
+      POLL_INTERVAL_MS: 1000
+      BATCH_SIZE: 100
+    depends_on:
+      - postgres
+      - kafka
+      - redis
+
+  # ========== Saga Orchestrator ==========
+  saga-orchestrator:
+    build: ./services/saga-orchestrator
+    container_name: qa_saga_orchestrator
+    environment:
+      DATABASE_URL: postgresql+psycopg2://qa:qa@postgres:5432/qa_kit
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_SAGA_TOPIC: saga-events
+      REDIS_URL: redis://redis:6379
+      NOTIFICATION_SERVICE_URL: http://notification-service:8003
+      PAYMENT_SERVICE_URL: http://payment-service:8004
+      INVENTORY_SERVICE_URL: http://inventory-service:8005
+      SERVICE_PORT: 8007
+    depends_on:
+      - postgres
+      - kafka
+      - redis
+      - notification-service
+      - payment-service
+      - inventory-service
+    ports:
+      - "8007:8007"
 
 
   worker-kafka:
@@ -53,11 +229,13 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg2://qa:qa@postgres:5432/qa_kit
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
-      KAFKA_ORDER_TOPIC: order_events
+      KAFKA_ORDER_TOPIC: order-events-v2
+      KAFKA_CONSUMER_TOPICS: order-events-v2,payment-events,inventory-events,notification-events
       RESET_ORDERS_ON_START: "true"
     depends_on:
       - postgres
       - kafka
+      - kafka-init
 
   portal:
     build: ./frontends/portal
@@ -210,3 +388,4 @@ volumes:
   postgres_data:
   es_data:
   grafana_data:
+  redis_data:
